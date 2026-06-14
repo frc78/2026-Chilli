@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Driver Training</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root {
+    --bg: #16191d;
+    --bg-correct: #1f8a3a;
+    --fg: #f3f3f3;
+    --muted: #8a8f99;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    transition: background-color 250ms ease;
+  }
+  body.correct { background: var(--bg-correct); transition: background-color 150ms ease; }
+  main {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+    box-sizing: border-box;
+    text-align: center;
+  }
+  #prompt {
+    font-size: clamp(3rem, 12vw, 10rem);
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    line-height: 1.05;
+  }
+  #status {
+    margin-top: 2rem;
+    color: var(--muted);
+    font-size: 1rem;
+  }
+  #warning {
+    margin-top: 0.5rem;
+    color: #e0b341;
+    font-size: 0.9rem;
+    min-height: 1.2em;
+  }
+  #help-btn {
+    position: fixed;
+    top: 1rem;
+    right: 1rem;
+    width: 2.5rem;
+    height: 2.5rem;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.25);
+    background: rgba(0,0,0,0.25);
+    color: var(--fg);
+    font-size: 1.1rem;
+    font-weight: 700;
+    cursor: pointer;
+    z-index: 10;
+  }
+  #help-btn:hover { background: rgba(0,0,0,0.45); }
+  #help-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.65);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 20;
+  }
+  #help-overlay.open { display: flex; }
+  #help-panel {
+    background: #21252b;
+    color: var(--fg);
+    border-radius: 8px;
+    padding: 1.5rem 2rem;
+    max-width: 90vw;
+    max-height: 85vh;
+    overflow: auto;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+  }
+  #help-panel h2 { margin: 0 0 1rem; font-size: 1.4rem; }
+  #help-panel table { border-collapse: collapse; font-size: 1rem; }
+  #help-panel th, #help-panel td {
+    text-align: left;
+    padding: 0.4rem 0.9rem;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  #help-panel th { color: var(--muted); font-weight: 500; }
+  #help-close {
+    margin-top: 1rem;
+    padding: 0.4rem 1rem;
+    background: rgba(255,255,255,0.08);
+    color: var(--fg);
+    border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  #help-close:hover { background: rgba(255,255,255,0.16); }
+</style>
+</head>
+<body>
+<button id="help-btn" title="Show button mappings" aria-label="Show button mappings">?</button>
+<div id="help-overlay" role="dialog" aria-modal="true" aria-labelledby="help-title">
+  <div id="help-panel">
+    <h2 id="help-title">Button mappings</h2>
+    <table>
+      <thead><tr><th>Action</th><th>Driver controller input</th></tr></thead>
+      <tbody id="help-rows"></tbody>
+    </table>
+    <button id="help-close">Close</button>
+  </div>
+</div>
+<main>
+  <div id="prompt">Connect a controller and press any button to begin.</div>
+  <div id="status">No controller connected.</div>
+  <div id="warning"></div>
+</main>
+<script>
+  // Action table. type "button" checks buttons[index].pressed (edge).
+  // type "axis" checks axes[index] crossing past threshold in given sign (edge).
+  // type "trigger" checks the standard-mapping trigger button .value past threshold (edge);
+  //   also accepts a raw axis index as fallback for non-standard mappings.
+  const ACTIONS = [
+    { label: "DEPLOY INTAKE",      hint: "Right Bumper",    type: "button",  index: 5 },
+    { label: "SHOOT",              hint: "Left Bumper",     type: "button",  index: 4 },
+    { label: "RETRACT",            hint: "Y",               type: "button",  index: 3 },
+    { label: "TURN IN PLACE",      hint: "B",               type: "button",  index: 1 },
+    { label: "RESET YAW",          hint: "Start",           type: "button",  index: 9 },
+    { label: "SWITCH INTAKE MODE", hint: "Back",            type: "button",  index: 8 },
+    { label: "INTAKE FORWARD",     hint: "Right Trigger",   type: "trigger", buttonIndex: 7, axisIndex: 3 },
+    { label: "INTAKE REVERSE",     hint: "Left Trigger",    type: "trigger", buttonIndex: 6, axisIndex: 2 },
+    { label: "FORWARD",            hint: "Left Stick ↑", type: "axis",  index: 1, sign: -1 },
+    { label: "BACKWARD",           hint: "Left Stick ↓", type: "axis",  index: 1, sign: +1 },
+    { label: "LEFT",               hint: "Left Stick ←", type: "axis",  index: 0, sign: -1 },
+    { label: "RIGHT",              hint: "Left Stick →", type: "axis",  index: 0, sign: +1 },
+  ];
+
+  const AXIS_THRESHOLD = 0.5;
+  const TRIGGER_THRESHOLD = 0.5;
+
+  const promptEl  = document.getElementById("prompt");
+  const statusEl  = document.getElementById("status");
+  const warningEl = document.getElementById("warning");
+
+  let currentAction = null;
+  let started = false;
+  let prevButtons = [];
+  let prevAxesActive = []; // boolean[] per axis: was past threshold last frame
+  let prevTriggers = {};   // buttonIndex -> bool past threshold
+
+  function pickNext() {
+    let next;
+    do {
+      next = ACTIONS[Math.floor(Math.random() * ACTIONS.length)];
+    } while (currentAction && next.label === currentAction.label && ACTIONS.length > 1);
+    currentAction = next;
+    promptEl.textContent = next.label;
+  }
+
+  function flashCorrect() {
+    document.body.classList.add("correct");
+    setTimeout(() => document.body.classList.remove("correct"), 250);
+  }
+
+  function getActiveGamepad() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (const p of pads) if (p) return p;
+    return null;
+  }
+
+  function handleCorrect() {
+    flashCorrect();
+    pickNext();
+  }
+
+  function matches(action, edges) {
+    if (action.type === "button") {
+      return edges.buttons[action.index] === true;
+    }
+    if (action.type === "axis") {
+      return edges.axes[action.index] === action.sign;
+    }
+    if (action.type === "trigger") {
+      if (edges.triggers[action.buttonIndex] === true) return true;
+      // Fallback: some gamepads expose triggers as axes (-1..1 or 0..1)
+      if (edges.axes[action.axisIndex] === +1) return true;
+      return false;
+    }
+    return false;
+  }
+
+  function poll() {
+    const gp = getActiveGamepad();
+    if (gp) {
+      statusEl.textContent = `Connected: ${gp.id}`;
+      if (gp.mapping !== "standard") {
+        warningEl.textContent = `Warning: gamepad mapping is "${gp.mapping || "unknown"}". Button/axis indices may not line up.`;
+      } else {
+        warningEl.textContent = "";
+      }
+
+      // Build edge sets
+      const buttonEdges = {};
+      const axisEdges   = {};
+      const triggerEdges = {};
+
+      gp.buttons.forEach((b, i) => {
+        const pressed = !!b.pressed;
+        if (pressed && !prevButtons[i]) buttonEdges[i] = true;
+        prevButtons[i] = pressed;
+
+        // Trigger edge (analog .value)
+        const active = (typeof b.value === "number" ? b.value : (pressed ? 1 : 0)) >= TRIGGER_THRESHOLD;
+        if (active && !prevTriggers[i]) triggerEdges[i] = true;
+        prevTriggers[i] = active;
+      });
+
+      gp.axes.forEach((v, i) => {
+        const sign = v > AXIS_THRESHOLD ? +1 : v < -AXIS_THRESHOLD ? -1 : 0;
+        const prevSign = prevAxesActive[i] || 0;
+        if (sign !== 0 && sign !== prevSign) axisEdges[i] = sign;
+        prevAxesActive[i] = sign;
+      });
+
+      // Start the drill on any input
+      if (!started) {
+        const anyButton = Object.keys(buttonEdges).length > 0;
+        const anyTrigger = Object.keys(triggerEdges).length > 0;
+        const anyAxis = Object.keys(axisEdges).length > 0;
+        if (anyButton || anyTrigger || anyAxis) {
+          started = true;
+          pickNext();
+        }
+      } else if (currentAction) {
+        if (matches(currentAction, { buttons: buttonEdges, axes: axisEdges, triggers: triggerEdges })) {
+          handleCorrect();
+        }
+      }
+    } else {
+      if (started) {
+        started = false;
+        currentAction = null;
+        promptEl.textContent = "Connect a controller and press any button to begin.";
+      }
+      statusEl.textContent = "No controller connected.";
+      warningEl.textContent = "";
+      prevButtons = [];
+      prevAxesActive = [];
+      prevTriggers = {};
+    }
+    requestAnimationFrame(poll);
+  }
+
+  window.addEventListener("gamepadconnected",   () => { /* poll picks it up */ });
+  window.addEventListener("gamepaddisconnected", () => { /* poll picks it up */ });
+
+  // Help panel
+  const helpBtn     = document.getElementById("help-btn");
+  const helpOverlay = document.getElementById("help-overlay");
+  const helpClose   = document.getElementById("help-close");
+  const helpRows    = document.getElementById("help-rows");
+  helpRows.innerHTML = ACTIONS
+    .map(a => `<tr><td>${a.label}</td><td>${a.hint}</td></tr>`)
+    .join("");
+  const openHelp  = () => helpOverlay.classList.add("open");
+  const closeHelp = () => helpOverlay.classList.remove("open");
+  helpBtn.addEventListener("click", openHelp);
+  helpClose.addEventListener("click", closeHelp);
+  helpOverlay.addEventListener("click", e => { if (e.target === helpOverlay) closeHelp(); });
+  window.addEventListener("keydown", e => { if (e.key === "Escape") closeHelp(); });
+
+  requestAnimationFrame(poll);
+</script>
+</body>
+</html>
